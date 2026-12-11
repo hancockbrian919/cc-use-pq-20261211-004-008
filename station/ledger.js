@@ -4,6 +4,7 @@ import { code, integer, text, choice, object, conflict, requireFact, notFound, r
 import { register, revise, recordScan, declarationSummary } from '../freight/declarations.js';
 import { decideDeclaration, inspectParcel, readiness } from '../freight/checkpoint.js';
 import { allocate, release, dispatch, frozenHandoff, flightUsage, flightCatalog } from '../freight/ramp.js';
+import { classifyDraft, blockingDraft, validateCapture, validateResolution, assertDecisionAllowed } from '../freight/conflicts.js';
 
 const tables = String.raw`
   PRAGMA foreign_keys = ON;
@@ -29,10 +30,19 @@ const tables = String.raw`
     flight TEXT NOT NULL, json TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS flight_receipts ON receipts(flight, receipt);
+  CREATE TABLE IF NOT EXISTS conflict_drafts (
+    id TEXT PRIMARY KEY, parcel TEXT NOT NULL REFERENCES parcels(id), seq INTEGER NOT NULL,
+    request TEXT NOT NULL UNIQUE, base_version INTEGER NOT NULL, base_seal TEXT NOT NULL,
+    payload TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open',
+    created_stamp TEXT NOT NULL, resolved_stamp TEXT, decision TEXT, reason TEXT,
+    result_version INTEGER
+  );
+  CREATE INDEX IF NOT EXISTS drafts_parcel_status ON conflict_drafts(parcel, status, seq);
 `;
 
 const permits = {
   register: 'warehouse', revise: 'warehouse', scan: 'warehouse',
+  syncScan: 'warehouse', resolveConflict: 'warehouse',
   decide: 'customs', inspect: 'security', allocate: 'ramp', release: 'ramp', dispatch: 'ramp'
 };
 
@@ -95,9 +105,59 @@ export class Ledger {
     return this.database.prepare('SELECT COALESCE(MAX(seq),0) value FROM journal').get().value;
   }
 
+  nextSeq() {
+    return this.database.prepare('SELECT COALESCE(MAX(seq),0) value FROM journal').get().value + 1;
+  }
+
   flightParcels(flight) {
     return this.database.prepare('SELECT json FROM parcels WHERE flight=?').all(flight)
       .map(row => JSON.parse(row.json));
+  }
+
+  hydrateDraft(row) {
+    return {
+      id: row.id, parcel: row.parcel, seq: row.seq, request: row.request,
+      status: row.status, baseVersion: row.base_version, baseSeal: row.base_seal,
+      payload: JSON.parse(row.payload), createdStamp: row.created_stamp,
+      resolvedStamp: row.resolved_stamp, decision: row.decision, reason: row.reason,
+      resultVersion: row.result_version
+    };
+  }
+
+  draftView(row, parcelRow) {
+    const draft = this.hydrateDraft(row);
+    const parcel = parcelRow ? JSON.parse(parcelRow.json) : null;
+    const view = {
+      id: draft.id, parcel: draft.parcel, status: draft.status,
+      baseVersion: draft.baseVersion, seal: draft.baseSeal,
+      grams: draft.payload.grams, counts: draft.payload.counts,
+      createdAt: draft.createdStamp, resolvedAt: draft.resolvedStamp,
+      decision: draft.decision, reason: draft.reason, resultVersion: draft.resultVersion
+    };
+    if (parcel) {
+      view.kind = classifyDraft(draft, parcel);
+      view.version = parcelRow.version;
+      view.currentSeal = parcel.seal;
+      view.stage = parcel.stage;
+    }
+    return view;
+  }
+
+  draftRows(id) {
+    return this.database.prepare('SELECT * FROM conflict_drafts WHERE parcel=? ORDER BY seq').all(id);
+  }
+
+  openDraftsFor(id) {
+    return this.draftRows(id).filter(row => row.status === 'open').map(row => this.hydrateDraft(row));
+  }
+
+  conflicts(options = {}) {
+    const status = options.status ?? 'open';
+    requireFact(status === 'open' || status === 'all', 'INVALID_CHOICE', '草案范围参数有误');
+    const rows = status === 'all'
+      ? this.database.prepare('SELECT * FROM conflict_drafts ORDER BY seq DESC').all()
+      : this.database.prepare("SELECT * FROM conflict_drafts WHERE status='open' ORDER BY seq").all();
+    return { drafts: rows.map(row => this.draftView(row, this.versioned(row.parcel))) };
   }
 
   decide(current, input, stamp) {
@@ -114,6 +174,109 @@ export class Ledger {
     }
   }
 
+  saveParcel(next, version) {
+    const record = summary(next, version);
+    this.database.prepare(`
+      INSERT INTO parcels(id,version,stage,waiting,flight,json) VALUES (?,?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET version=excluded.version, stage=excluded.stage,
+        waiting=excluded.waiting, flight=excluded.flight, json=excluded.json
+    `).run(next.id, version, next.stage, record.waiting, record.allocation, JSON.stringify(next));
+    return record;
+  }
+
+  logCommand(input, version, stamp, response, seq = null) {
+    const journalSeq = seq ?? this.nextSeq();
+    this.database.prepare(`
+      INSERT INTO journal(seq,request,digest,parcel,version,role,action,stamp,response)
+      VALUES (?,?,?,?,?,?,?,?,?)
+    `).run(journalSeq, input.request, digest(input), input.parcel, version,
+      input.role, input.action, stamp, JSON.stringify(response));
+    this.database.prepare('INSERT INTO event_facts(seq,input) VALUES (?,?)')
+      .run(journalSeq, JSON.stringify(input.data));
+    return journalSeq;
+  }
+
+  // 断连重连分流：原版本+原封签+开放可改时直接入账；否则落为可追溯冲突草案。
+  syncScan(input, row) {
+    if (!row) throw notFound('货箱');
+    const capture = validateCapture(input.data);
+    const stamp = this.clock().toISOString();
+    const current = JSON.parse(row.json);
+    const direct = input.version === row.version
+      && capture.seal === current.seal
+      && current.stage === 'open';
+
+    if (direct) {
+      const next = recordScan(current, capture, 'warehouse');
+      const version = row.version + 1;
+      const parcel = this.saveParcel(next, version);
+      const response = { route: 'posted', parcel, stamp };
+      this.logCommand(input, version, stamp, response);
+      this.database.exec('COMMIT');
+      return { ...response, replayed: false };
+    }
+
+    const seq = this.nextSeq();
+    const draftId = 'CFD-' + String(seq).padStart(6, '0');
+    this.database.prepare(`
+      INSERT INTO conflict_drafts(id,parcel,seq,request,base_version,base_seal,payload,status,created_stamp)
+      VALUES (?,?,?,?,?,?,?,'open',?)
+    `).run(draftId, input.parcel, seq, input.request, input.version, capture.seal,
+      JSON.stringify(capture), stamp);
+    const draftRow = this.database.prepare('SELECT * FROM conflict_drafts WHERE id=?').get(draftId);
+    const draft = this.draftView(draftRow, row);
+    const response = { route: 'draft', draft, stamp };
+    this.logCommand(input, row.version, stamp, response, seq);
+    this.database.exec('COMMIT');
+    return { ...response, replayed: false };
+  }
+
+  // 冲突复核：同封签草案可采信（重置旧观察绑定的查验安检）或驳回；
+  // 封签落后或已交接的草案只能核销归档，永不触碰冻结回执。
+  resolveConflict(input, row) {
+    if (!row) throw notFound('货箱');
+    conflict(input.version === row.version, 'STALE_VERSION',
+      '复核视图中的货箱版本已变化，请刷新冲突视图后再办', { currentVersion: row.version });
+    const resolution = validateResolution(input.data);
+    const stamp = this.clock().toISOString();
+    const draftRow = this.database.prepare('SELECT * FROM conflict_drafts WHERE id=?').get(resolution.draft);
+    if (!draftRow || draftRow.parcel !== input.parcel) throw notFound('冲突草案');
+    conflict(draftRow.status === 'open', 'DRAFT_RESOLVED', '该冲突草案已办结，不能重复处理');
+
+    const current = JSON.parse(row.json);
+    const draft = this.hydrateDraft(draftRow);
+    const kind = classifyDraft(draft, current);
+    assertDecisionAllowed(resolution.decision, kind, current.stage);
+
+    if (resolution.decision === 'accept') {
+      const next = recordScan(current, draft.payload, 'warehouse');
+      const version = row.version + 1;
+      const parcel = this.saveParcel(next, version);
+      this.database.prepare(`
+        UPDATE conflict_drafts SET status='accepted', resolved_stamp=?, decision=?, reason=?, result_version=?
+        WHERE id=?
+      `).run(stamp, resolution.decision, resolution.reason, version, draftRow.id);
+      const updatedRow = this.database.prepare('SELECT * FROM conflict_drafts WHERE id=?').get(draftRow.id);
+      const draftView = this.draftView(updatedRow, this.versioned(input.parcel));
+      const response = { route: 'accepted', parcel, draft: draftView, stamp };
+      this.logCommand(input, version, stamp, response);
+      this.database.exec('COMMIT');
+      return { ...response, replayed: false };
+    }
+
+    const status = resolution.decision === 'reject' ? 'rejected' : 'archived';
+    this.database.prepare(`
+      UPDATE conflict_drafts SET status=?, resolved_stamp=?, decision=?, reason=? WHERE id=?
+    `).run(status, stamp, resolution.decision, resolution.reason, draftRow.id);
+    const updatedRow = this.database.prepare('SELECT * FROM conflict_drafts WHERE id=?').get(draftRow.id);
+    const draftView = this.draftView(updatedRow, row);
+    const parcel = summary(current, row.version);
+    const response = { route: status, parcel, draft: draftView, stamp };
+    this.logCommand(input, row.version, stamp, response);
+    this.database.exec('COMMIT');
+    return { ...response, replayed: false };
+  }
+
   execute(command) {
     const input = validateCommand(command);
     const fingerprint = digest(input);
@@ -127,32 +290,32 @@ export class Ledger {
       }
 
       const row = this.versioned(input.parcel);
+      if (input.action === 'syncScan') return this.syncScan(input, row);
+      if (input.action === 'resolveConflict') return this.resolveConflict(input, row);
+
       if (input.action === 'register') {
         conflict(!row && input.version === 0, 'ALREADY_REGISTERED', '货箱已存在或登记版本有误');
       } else {
         if (!row) throw notFound('货箱');
         conflict(input.version === row.version, 'STALE_VERSION', '操作前请刷新当前货箱',
           { currentVersion: row.version });
+        const current = JSON.parse(row.json);
+        if (input.action === 'allocate' || input.action === 'dispatch') {
+          const blocker = blockingDraft(this.openDraftsFor(input.parcel), current);
+          conflict(!blocker, 'CONFLICT_DRAFT_OPEN',
+            '该箱挂有同封签未结冲突实扫草案，仓内复核办结前装载岗不得新建预留或确认交接',
+            { draftId: blocker?.id ?? null });
+        }
       }
 
       const stamp = this.clock().toISOString();
       const next = this.decide(row ? JSON.parse(row.json) : null, input, stamp);
       const version = (row?.version ?? 0) + 1;
-      const record = summary(next, version);
-      this.database.prepare(`
-        INSERT INTO parcels(id,version,stage,waiting,flight,json) VALUES (?,?,?,?,?,?)
-        ON CONFLICT(id) DO UPDATE SET version=excluded.version, stage=excluded.stage,
-          waiting=excluded.waiting, flight=excluded.flight, json=excluded.json
-      `).run(next.id, version, next.stage, record.waiting, record.allocation, JSON.stringify(next));
+      const record = this.saveParcel(next, version);
 
       if (input.action === 'dispatch') this.saveReceipt(next);
       const response = { parcel: record, stamp };
-      const logged = this.database.prepare(`
-        INSERT INTO journal(request,digest,parcel,version,role,action,stamp,response)
-        VALUES (?,?,?,?,?,?,?,?)
-      `).run(input.request, fingerprint, next.id, version, input.role, input.action, stamp, JSON.stringify(response));
-      this.database.prepare('INSERT INTO event_facts(seq,input) VALUES (?,?)')
-        .run(logged.lastInsertRowid, JSON.stringify(input.data));
+      this.logCommand(input, version, stamp, response);
       this.database.exec('COMMIT');
       return { ...response, replayed: false };
     } catch (error) {
@@ -199,7 +362,10 @@ export class Ledger {
     const row = this.versioned(code(id, '货箱'));
     if (!row) throw notFound('货箱');
     const parcel = JSON.parse(row.json);
-    return { ...parcel, version: row.version, readiness: readiness(parcel) };
+    return {
+      ...parcel, version: row.version, readiness: readiness(parcel),
+      drafts: this.draftRows(id).map(draftRow => this.draftView(draftRow, row))
+    };
   }
 
   history(id, before = Number.MAX_SAFE_INTEGER) {
@@ -222,7 +388,7 @@ export class Ledger {
     `).get(id, sequence);
     if (!event) throw notFound('操作依据');
     const { input, response, ...metadata } = event;
-    return { ...metadata, evidence: JSON.parse(input), result: JSON.parse(response).parcel };
+    return { ...metadata, evidence: JSON.parse(input), result: JSON.parse(response).parcel ?? null };
   }
 
   flights() {

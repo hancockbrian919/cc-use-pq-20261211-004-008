@@ -119,3 +119,48 @@ textarea { resize: vertical; min-height: 86px; }
 .manifest-row small { text-align: right; }
 .manifest-selection { display: flex; gap: 10px; align-items: end; }
 .manifest-selection label { flex: 1; }
+
+/* 离线暂存与冲突复核 */
+body { overflow-x: clip; }
+.stash-banner {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+  margin: 0 0 12px; padding: 10px 12px;
+  border: 1px solid #c9a14b; border-radius: 8px; background: #fdf6e3;
+}
+.stash-banner p { margin: 0; flex: 1 1 240px; min-width: 0; font-size: .9rem; }
+.sync-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin: 10px 0 14px; }
+.sync-toolbar .note { flex: 1 1 220px; margin: 0; }
+.sync-panel h3, .sync-panel h4 { margin: 14px 0 8px; }
+.sync-group { margin-bottom: 10px; }
+.sync-group h4 { font-size: .98rem; }
+.sync-list { margin: 0; }
+.sync-card {
+  border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px;
+  margin-bottom: 10px; background: #fbfdfb; min-width: 0;
+}
+.sync-card .fact-list { margin: 6px 0; }
+.sync-card .fact-list li { padding: 4px 0; overflow-wrap: anywhere; }
+.sync-card-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: space-between; }
+.sync-card-head strong { overflow-wrap: anywhere; }
+.badge {
+  display: inline-block; padding: 3px 9px; border-radius: 999px;
+  font-size: .78rem; font-weight: 700; line-height: 1.35; max-width: 100%;
+}
+.badge-block { background: #fbe7e0; color: #91240d; border: 1px solid #e0a48f; }
+.badge-archive { background: #e8eef0; color: #41575f; border: 1px solid #b9c9ce; }
+.badge-ok { background: #e4f2df; color: #27542b; border: 1px solid #a9cf9d; }
+.resolve-form { display: grid; gap: 8px; margin-top: 8px; }
+.resolve-label { font-size: .84rem; }
+.resolve-form input { width: 100%; min-width: 0; }
+.sync-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.sync-actions button { min-height: 40px; }
+.resolved-card { background: #f6f9f5; }
+#outbox { background: #eef4fb; border-color: #6f93b8; color: #1d3f63; }
+#outbox:hover { background: #dceaf8; }
+@media (max-width: 760px) {
+  .sync-card { padding: 9px 10px; }
+  .manifest-row { flex-wrap: wrap; }
+  .manifest-row small { text-align: left; }
+  .join { flex-wrap: wrap; }
+  .join button { width: 100%; }
+}

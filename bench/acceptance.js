@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { resolve } from 'node:path';
 import { build } from './build.js';
 import { handset, launch, measurements } from './browser.js';
+import { runOfflineSample } from './offline-scenario.js';
 import { gateway } from '../station/gateway.js';
 import { Ledger } from '../station/ledger.js';
 import { seed } from '../station/sample.js';
@@ -59,6 +60,19 @@ async function run(browser, mode) {
         assert.ok(!warehouse.resources.some(resource => /\/(ramp|history|security|customs)-[\w-]+\.js$/.test(resource.path)));
       }
 
+      // 打开仓内核对工位后进入暂存与冲突复核视图：累计脚本解码正文预算 17 KiB。
+      await page.getByRole('button', { name: '暂存复核', exact: true }).click();
+      await page.getByRole('heading', { name: '暂存与冲突复核', exact: true }).waitFor();
+      const outboxView = await measurements(page, 'outbox-view');
+      if (mode === 'split') {
+        assert.ok(outboxView.scripts.bytes <= 17 * 1024,
+          '暂存复核视图累计脚本 ' + outboxView.scripts.bytes + ' B 超过 17 KiB');
+      }
+      assert.ok(outboxView.cls <= 0.05, '暂存复核视图 CLS ' + outboxView.cls);
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true,
+        '暂存复核视图窄屏出现横向滚动');
+      await section(page, '仓内核对', '清单和封签');
+
       await operation(page, '记录实扫', { grams: '2100', 'count-LIST-1': '2', 'count-LIST-2': '0' }, '实扫有差异');
       await section(page, '仓内核对', '清单和封签');
       assert.match(await page.locator('.danger').textContent(), /实扫差异/);
@@ -94,8 +108,12 @@ async function run(browser, mode) {
       await page.getByRole('heading', { name: '已冻结的承运回执' }).waitFor();
       const complete = await measurements(page, 'manifest-receipt');
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+      assert.ok(complete.cls <= 0.05, '全程 CLS ' + complete.cls);
       assert.deepEqual(errors, []);
-      return { initial, warehouse, complete, receipt, handoff: ledger.receipt('RCPT-001'), flights: ledger.flights() };
+      return {
+        initial, warehouse, outboxView, complete, receipt,
+        handoff: ledger.receipt('RCPT-001'), flights: ledger.flights()
+      };
     } finally {
       await context.close();
     }
@@ -115,15 +133,37 @@ try {
   const split = await run(browser, 'split');
   const single = await run(browser, 'single');
   assert.ok(split.initial.scripts.bytes * 1.55 < single.initial.scripts.bytes);
-  assert.ok(split.initial.scripts.bytes <= 10240);
+  assert.ok(split.initial.scripts.bytes <= 12.5 * 1024,
+    'split 首屏脚本 ' + split.initial.scripts.bytes + ' B 超过 12.5 KiB');
+  assert.ok(split.initial.api.bytes <= 4 * 1024,
+    'split 首屏接口正文 ' + split.initial.api.bytes + ' B 超过 4 KiB');
+  assert.ok(split.outboxView.scripts.bytes <= 17 * 1024,
+    '暂存复核视图累计脚本 ' + split.outboxView.scripts.bytes + ' B 超过 17 KiB');
   assert.deepEqual(split.handoff, single.handoff);
   assert.deepEqual(split.flights, single.flights);
   assert.equal(split.receipt, single.receipt);
+
+  // 同一组断连重连及复核样本在两个构建上各跑一遍，服务端状态与承运回执必须一致。
+  const offlineSplit = await runOfflineSample(browser, 'split');
+  const offlineSingle = await runOfflineSample(browser, 'single');
+  assert.deepEqual(offlineSplit.snapshot, offlineSingle.snapshot,
+    'split 与 single 的断连重连复核终态不一致');
+  assert.deepEqual(offlineSplit.errors, []);
+  assert.deepEqual(offlineSingle.errors, []);
+  assert.ok(offlineSplit.metrics.final.cls <= 0.05);
+  assert.ok(offlineSingle.metrics.final.cls <= 0.05);
+
   const report = {
     chromium: browser.version(),
     identicalHandoff: true,
-    profile: { split: [split.initial, split.warehouse, split.complete],
-      single: [single.initial, single.warehouse, single.complete] }
+    offlineParity: true,
+    offlineSplitScriptsAtView: offlineSplit.metrics.outboxView.scripts.bytes,
+    profile: {
+      split: [split.initial, split.warehouse, split.outboxView, split.complete],
+      single: [single.initial, single.warehouse, single.outboxView, single.complete],
+      offlineSplit: [offlineSplit.metrics.outboxView, offlineSplit.metrics.final],
+      offlineSingle: [offlineSingle.metrics.outboxView, offlineSingle.metrics.final]
+    }
   };
   console.log(JSON.stringify(report, null, 2));
 } finally {

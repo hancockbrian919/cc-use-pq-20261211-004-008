@@ -13,6 +13,8 @@ const roleFor = {
   register: 'warehouse',
   revise: 'warehouse',
   scan: 'warehouse',
+  syncScan: 'warehouse',
+  resolveConflict: 'warehouse',
   decide: 'customs',
   inspect: 'security',
   allocate: 'ramp',

@@ -61,6 +61,10 @@ async function api(ledger, request, response, url) {
     epoch: number(searchParams, 'epoch'),
     limit: number(searchParams, 'limit', 12)
   }));
+  if (pathname === '/api/conflicts') {
+    if (request.method !== 'GET') throw new FreightError('BAD_METHOD', '查询须使用 GET', 405);
+    return json(response, ledger.conflicts({ status: searchParams.get('status') ?? 'open' }));
+  }
   if (pathname === '/api/flights') return json(response, ledger.flights());
   const [, , resource, key, action, item, extra] = pathname.split('/');
   if (extra !== undefined || !key) throw notFound('查询');

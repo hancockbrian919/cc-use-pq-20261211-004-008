@@ -1,20 +1,23 @@
 import { button, node, waitingNames } from '../components.js';
 
 const verbs = {
-  register: '登记', revise: '更正申报', scan: '实扫', decide: '清单裁决',
+  register: '登记', revise: '更正申报', scan: '实扫', syncScan: '离线实扫同步',
+  resolveConflict: '冲突复核', decide: '清单裁决',
   inspect: '安检', allocate: '预留', release: '解除预留', dispatch: '交接'
 };
 
 const offices = { warehouse: '仓内', customs: '查验', security: '安检', ramp: '装载' };
 
+const decisionLabels = { accept: '采信草案', reject: '驳回归档', archive: '核销归档' };
+
 function operationTitle(event) {
-  return '第 ' + event.version + ' 次变更 · ' + offices[event.role] + ' · ' + verbs[event.action];
+  return '第 ' + event.version + ' 次变更 · ' + offices[event.role] + ' · ' + (verbs[event.action] ?? event.action);
 }
 
 function inputRows(evidence) {
   const titles = {
     seal: '封签', reason: '依据', grams: '实测总克重', flight: '航班', receipt: '承运回执',
-    id: '清单号', outcome: '结论', method: '安检方式'
+    id: '清单号', outcome: '结论', method: '安检方式', draft: '冲突草案', decision: '复核决定'
   };
   const rows = [];
   for (const [key, value] of Object.entries(evidence)) {
@@ -24,6 +27,8 @@ function inputRows(evidence) {
       }
     } else if (key === 'counts') {
       for (const count of value) rows.push('实扫 ' + count.id + ' · ' + count.units + ' 件');
+    } else if (key === 'decision') {
+      rows.push((titles[key] ?? key) + ' · ' + (decisionLabels[value] ?? value));
     } else {
       rows.push((titles[key] ?? key) + ' · ' + value);
     }
@@ -34,7 +39,7 @@ function inputRows(evidence) {
 function detailRows(fact) {
   const panel = node('div');
   panel.append(node('h3', operationTitle(fact)),
-    node('p', fact.stamp + ' · 当时状态 ' + waitingNames[fact.result.waiting], 'meta'));
+    node('p', fact.stamp + (fact.result ? ' · 当时状态 ' + waitingNames[fact.result.waiting] : ' · 草案分流，货箱状态未变'), 'meta'));
   const details = node('ul', undefined, 'fact-list');
   for (const row of inputRows(fact.evidence)) details.append(node('li', row));
   panel.append(details);

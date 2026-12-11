@@ -1,4 +1,5 @@
 import { button, node, request, waitingNames } from './components.js';
+import { cacheDetail, cachedDetail } from './local.js';
 
 const list = document.querySelector('#queue-list');
 const filter = document.querySelector('#filter');
@@ -17,6 +18,7 @@ const panels = {
   customs: ['清单查验', () => import('./panels/customs.js')],
   security: ['航空安检', () => import('./panels/security.js')],
   ramp: ['装载交接', () => import('./panels/ramp.js')],
+  sync: ['暂存复核', () => import('./panels/sync.js')],
   history: ['处理记录', () => import('./panels/history.js')]
 };
 
@@ -70,11 +72,22 @@ async function selectParcel(id, focus = false) {
   try {
     const parcel = await request('/api/parcels/' + encodeURIComponent(id));
     if (turn !== viewGeneration) return;
+    cacheDetail(parcel);
     activeParcel = parcel;
     render(parcel);
     if (focus) workspace.querySelector('h2').focus({ preventScroll: true });
   } catch (error) {
-    if (turn === viewGeneration) show(error.message, true);
+    if (turn !== viewGeneration) return;
+    const cached = cachedDetail(id);
+    if (cached) {
+      activeParcel = cached;
+      render(cached);
+      workspace.prepend(node('p',
+        '网络不可达，显示本机缓存的 ' + id + ' 第 ' + cached.version + ' 版资料；实扫可先暂存，重连后分流同步。', 'note'));
+      if (focus) workspace.querySelector('h2').focus({ preventScroll: true });
+    } else {
+      show(error.message, true);
+    }
   }
 }
 
@@ -108,7 +121,10 @@ async function openPanel(key, parcel, detail, tabs, selected) {
     const allowed = () => turn === viewGeneration;
     const content = await panel.render(parcel, {
       request,
-      submit: (action, data) => submit(key, action, data, parcel, allowed)
+      submit: (action, data, options) => submit(key, action, data, parcel, allowed, options),
+      openOutbox: () => openOutboxView(),
+      openParcel: id => selectParcel(id, true),
+      onStashed: record => showStashBanner(record)
     });
     if (allowed()) detail.replaceChildren(content);
   } catch (error) {
@@ -129,7 +145,7 @@ function requestCode() {
   return 'UI-' + crypto.randomUUID().replaceAll('-', '').slice(0, 25).toUpperCase();
 }
 
-async function submit(role, action, data, parcel, allowed) {
+async function submit(role, action, data, parcel, allowed, options = {}) {
   const body = { parcel: parcel.id, version: parcel.version, role, action, data };
   const fingerprint = JSON.stringify(body);
   const requestId = sessionCommand?.fingerprint === fingerprint ? sessionCommand.id : requestCode();
@@ -141,7 +157,7 @@ async function submit(role, action, data, parcel, allowed) {
       body: JSON.stringify({ request: requestId, ...body })
     });
   } catch (error) {
-    if (error.code === 'STALE_VERSION' && allowed()) {
+    if (error.code === 'STALE_VERSION' && allowed() && options.refreshStale !== false) {
       await selectParcel(parcel.id);
       if (activeParcel?.id === parcel.id) {
         workspace.prepend(node('p', '货箱已刷新，请看新版后重新办理。', 'danger'));
@@ -152,6 +168,38 @@ async function submit(role, action, data, parcel, allowed) {
   if (sessionCommand?.id === requestId) sessionCommand = undefined;
   if (allowed()) await selectParcel(parcel.id);
   await queue();
+}
+
+// 仓内实扫的断网/版本过时暂存由 warehouse 面板调用 outbox 完成；
+// 这里只负责把“已暂存”横幅挂到当前工作台。
+function showStashBanner(record) {
+  const banner = node('div', undefined, 'stash-banner');
+  banner.append(node('p', '实扫已暂存：' + record.parcel + '（封签 ' + record.seal
+    + '，依据第 ' + record.version + ' 版）。恢复连接后在“暂存与冲突复核”分流同步。'));
+  banner.append(button('打开暂存与冲突复核', openOutboxView));
+  workspace.prepend(banner);
+}
+
+async function openOutboxView() {
+  returnFocus = document.querySelector('#outbox') ?? returnFocus;
+  activeParcel = undefined;
+  const turn = ++viewGeneration;
+  show('正在读取暂存与冲突复核');
+  try {
+    const panel = await import('./panels/sync.js');
+    if (turn !== viewGeneration) return;
+    const content = await panel.render(null, {
+      request,
+      close,
+      openParcel: id => selectParcel(id, true)
+    });
+    if (turn !== viewGeneration) return;
+    workspace.replaceChildren(content);
+    workspace.hidden = false;
+    workspace.querySelector('h2')?.focus({ preventScroll: true });
+  } catch (error) {
+    if (turn === viewGeneration) show(error.message, true);
+  }
 }
 
 document.querySelector('#find').addEventListener('submit', event => {
@@ -188,6 +236,7 @@ document.querySelector('#manifest').addEventListener('click', async event => {
     if (turn === viewGeneration) show(error.message, true);
   }
 });
+document.querySelector('#outbox').addEventListener('click', openOutboxView);
 filter.addEventListener('change', () => queue());
 next.addEventListener('click', () => queue(true));
 

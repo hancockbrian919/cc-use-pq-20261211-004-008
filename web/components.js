@@ -75,8 +75,8 @@ export function actionForm(title, fields, submit) {
     output.textContent = '正在提交';
     output.classList.remove('danger');
     try {
-      await submit(Object.fromEntries(new FormData(form)));
-      output.textContent = '操作已确认';
+      const message = await submit(Object.fromEntries(new FormData(form)));
+      output.textContent = typeof message === 'string' && message ? message : '操作已确认';
     } catch (error) {
       output.textContent = error instanceof SyntaxError ? '请检查 JSON 格式' : error.message;
       output.classList.add('danger');
